@@ -4,6 +4,13 @@
 
 **An AI movie concierge.** Tell it what you're in the mood for, like *"something like Interstellar, but funny,"* and it finds real movies, explains why each one fits, and shows every step it took to get there. Connect your Letterboxd and it learns your taste. Add a friend's and it plans movie night for both of you.
 
+**[Live demo](https://marquee-rdgp.onrender.com)** · [GraphQL API](#graphql-api) · [Benchmark results](./apps/api/eval-reports/RESULTS.md) · [Agentforce integration](./integrations/salesforce)
+
+<p align="center">
+  <img src="./docs/screenshots/home.jpg" alt="Marquee home page: a marquee sign asking what are you in the mood for, a request box with suggestions, and a row of recommendations based on a five star rating for Parasite" width="62%">
+  <img src="./docs/screenshots/concierge.jpg" alt="The Ask Marquee panel answering a request for something like Parasite but funnier under 2 hours, with three picks and a reason for each" width="34%">
+</p>
+
 ## Why I built this
 
 I love movies. They're how I escape. Even if it's only for 30 minutes, I get to live alongside the characters for a while, and honestly that feels like an honor. I also love the other side of watching: catching the details a director put there on purpose and figuring out why.
