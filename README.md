@@ -193,6 +193,10 @@ Each agent step is pushed as it happens, and each pick in the final result is a 
 - **Disconnecting stops the run.** When the client unsubscribes or the socket drops, the agent's `AbortSignal` fires and it stops spending tokens. The event bridge is a hand written async iterator rather than an async generator for exactly this reason: a generator parked on an `await` can't act on `return()` until that await settles, so a client that left mid tool call would have kept the agent running. The test for this failed against the generator version.
 - **The web app still uses server-sent events.** SSE is one way (server to browser) and that is all the UI needs. The WebSocket endpoint is two way, and is there for clients that want the agent and the movie graph over one connection.
 
+### Called from Salesforce
+
+The GraphQL API has a second client besides curl: an Apex action that lets an Agentforce agent search movies through it. The code, its tests, and a real response are in [`integrations/salesforce`](./integrations/salesforce).
+
 ## MCP tools
 
 | Tool | What it does |
