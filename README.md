@@ -28,7 +28,7 @@ flowchart LR
     Desktop[Claude Desktop]
   end
   subgraph Server["Express server (one Render service)"]
-    API[REST routes]
+    API[REST and GraphQL routes]
     Agent[Concierge agent]
     Client[MCP client]
     MCP[Movie MCP server]
@@ -57,7 +57,7 @@ The repo has three packages:
 | Package | What it is |
 | --- | --- |
 | `packages/tmdb-mcp` | The movie MCP server: a typed TMDB client, the Letterboxd reader, Blend, and 8 tools. Runs over stdio for Claude Desktop or in process for the app. |
-| `apps/api` | Express API, the concierge agent loop, server-sent events streaming, rate limits, and the eval harness. |
+| `apps/api` | Express API (REST and GraphQL), the concierge agent loop, real time streaming over server-sent events and WebSocket, rate limits, and the eval harness. |
 | `apps/web` | The React app. Plain CSS, no UI framework. |
 
 ## How the concierge works
@@ -130,6 +130,69 @@ Anything that satisfies that can drive the concierge, so the comparison runs **t
 
 Adding a model is one entry in `BACKENDS` in [`models.ts`](./apps/api/src/eval/models.ts).
 
+## GraphQL API
+
+The same movie data is also served as a graph at `/api/graphql`. The REST routes return a fixed shape per URL. Here the client names the fields it wants, and a field only costs something if it was asked for.
+
+```graphql
+{
+  search(query: "arrival") {
+    movies {
+      title
+      year
+      director                          # detail field, fetched on demand
+      cast(first: 3) { name character }
+      recommendations(first: 3) { title rating }
+    }
+  }
+}
+```
+
+```bash
+curl -s localhost:8787/api/graphql -H 'content-type: application/json' \
+  -d '{"query":"{ movie(id: 496243) { title director watchProviders { stream } } }"}'
+```
+
+**How it resolves.** List fields (title, year, rating, genres) come from the one TMDB call that produced the list. Detail fields (director, cast, runtime, where to watch) and `recommendations` are lazy: the resolver for each runs only when a query selects it, and costs one TMDB lookup per movie. A per request cache dedupes them, so five detail fields on one movie is one lookup, and a movie that shows up in ten recommendation lists is still one lookup. The schema and resolvers are in [`graphql.ts`](./apps/api/src/graphql.ts).
+
+**Guardrails.** A public GraphQL endpoint lets strangers write the queries, so the limits are in code and each one has a test that fails if it is removed:
+
+| Limit | Why |
+| --- | --- |
+| Query text capped at 4,000 characters | Cheap first cut, before parsing. |
+| Nesting capped at 6 levels, counted through fragments | `recommendations { recommendations { ... } }` is recursive. Checked before anything runs. |
+| 25 lazy lookups per request | Depth alone doesn't bound cost: 20 movies each asking for 20 recommendations is three levels deep and 400 lookups. Counted while running, and the fields already resolved are kept. |
+| List arguments clamped to 20 | `cast(first: 9999)` returns 20. |
+| 30 requests a minute per visitor | Polite use of the TMDB API. |
+| Upstream and internal errors replaced | Clients see an error code, never TMDB's text or a stack trace. |
+
+Status codes follow the usual GraphQL convention: 400 when the request never ran (bad syntax, unknown field, too deep), and 200 with an `errors` array when it ran and part of it failed, because the rest of `data` is still good.
+
+### Real time: the agent as a subscription
+
+HTTP is one request and one response. A subscription is one request and many responses pushed over time, so it runs over WebSocket (the [graphql-ws](https://github.com/enisdenjo/graphql-ws) protocol) on the same path:
+
+```graphql
+subscription {
+  concierge(message: "a tense thriller under two hours") {
+    type            # STEP, TOOL_START, TOOL_END, then DONE or ERROR
+    tool
+    args
+    summary
+    result {
+      reply
+      picks { reason grounded movie { title director } }
+    }
+  }
+}
+```
+
+Each agent step is pushed as it happens, and each pick in the final result is a full `Movie` node, so the client can ask the graph for more about it in the same message. Three details worth knowing:
+
+- **It is the same agent behind the same gate.** The subscription, the REST route, and the server-sent events route all go through one function, [`checkConciergeAccess`](./apps/api/src/access.ts), and share one rate limiter. A second transport with its own checks would be a second, unmetered door to the only part of this app that costs money.
+- **Disconnecting stops the run.** When the client unsubscribes or the socket drops, the agent's `AbortSignal` fires and it stops spending tokens. The event bridge is a hand written async iterator rather than an async generator for exactly this reason: a generator parked on an `await` can't act on `return()` until that await settles, so a client that left mid tool call would have kept the agent running. The test for this failed against the generator version.
+- **The web app still uses server-sent events.** SSE is one way (server to browser) and that is all the UI needs. The WebSocket endpoint is two way, and is there for clients that want the agent and the movie graph over one connection.
+
 ## MCP tools
 
 | Tool | What it does |
@@ -168,7 +231,7 @@ npm start              # http://localhost:8787
 
 - **No keys yet?** `MARQUEE_DEMO=1 npm start` runs the whole app on sample data, including sample Letterboxd diaries for any username.
 - **Live reload:** `npm run dev`, then open http://localhost:5173.
-- **Tests:** `npm test`. 79 tests cover the TMDB client, the Letterboxd parser, Blend, every MCP tool over a real MCP connection, the agent loop and streaming, the API, the rate limiter, the eval scorer, and the OpenAI-compatible adapter. They run on sample data with no keys or network.
+- **Tests:** `npm test`. 101 tests cover the TMDB client, the Letterboxd parser, Blend, every MCP tool over a real MCP connection, the agent loop and streaming, the REST API, the GraphQL API over HTTP and over a real WebSocket, the rate limiter, the eval scorer, and the OpenAI-compatible adapter. They run on sample data with no keys or network.
 - **Eval:** `npm run eval` (needs both keys), or `npm run eval -- 5` for a quick 5 case run.
 
 ## Use the MCP server in Claude Desktop
@@ -197,7 +260,7 @@ Then ask Claude things like "blend my Letterboxd with my friend's and pick somet
 
 ## Tech
 
-TypeScript, React 19, Vite, Express 5, Model Context Protocol SDK, Anthropic SDK, server-sent events, Zod, Vitest, GitHub Actions, Render.
+TypeScript, React 19, Vite, Express 5, GraphQL (graphql-js, graphql-ws), WebSockets, Model Context Protocol SDK, Anthropic SDK, server-sent events, Zod, Vitest, GitHub Actions, Render.
 
 Movie data from [TMDB](https://www.themoviedb.org). This product uses the TMDB API but is not endorsed or certified by TMDB.
 

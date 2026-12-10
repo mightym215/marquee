@@ -19,11 +19,15 @@
     "@marquee/tmdb-mcp": "1.0.0",
     "@modelcontextprotocol/sdk": "^1.32.1",
     "express": "^5.1.0",
+    "graphql": "^16.15.0",
+    "graphql-ws": "^6.5.0",
+    "ws": "^8.23.2",
     "zod": "^3.25.76"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
     "@types/supertest": "^7.2.1",
+    "@types/ws": "^8.18.2",
     "supertest": "^7.3.1",
     "tsx": "^4.23.15"
   }

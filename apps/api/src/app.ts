@@ -10,18 +10,17 @@ import {
   type LetterboxdDiary,
   type TmdbClient,
 } from "@marquee/tmdb-mcp";
-import { conciergeRequestSchema, type ConciergeEvent, type ConciergeRequest, type ConciergeResult } from "./agent.js";
+import { checkConciergeAccess, defaultConciergeLimiter, type ConciergeRunner } from "./access.js";
+import { conciergeRequestSchema, type ConciergeRequest } from "./agent.js";
+import { runGraphql, type GraphqlRequestBody } from "./graphql.js";
 import { createRateLimiter } from "./rateLimit.js";
 
-export interface ConciergeHooks {
-  onEvent?: (event: ConciergeEvent) => void;
-  signal?: AbortSignal;
-}
+export type { ConciergeHooks } from "./access.js";
 
 export interface AppOptions {
   tmdb: TmdbClient;
   /** Runs the concierge agent. Null when no Anthropic key is configured. */
-  concierge: ((req: ConciergeRequest, hooks?: ConciergeHooks) => Promise<ConciergeResult>) | null;
+  concierge: ConciergeRunner | null;
   /** Tool names the concierge can use, shown in the UI. */
   tools?: { name: string; title?: string; description?: string }[];
   demo?: boolean;
@@ -44,14 +43,9 @@ export function createApp(options: AppOptions): Express {
   const { tmdb, concierge, tools = [], demo = false, staticDir, letterboxdFetch } = options;
   const letterboxdLimiter = createRateLimiter({ perIpLimit: 12, windowMs: 60_000, dailyLimit: 3000 });
   const diaryCache = new Map<string, { at: number; diary: LetterboxdDiary }>();
-  const limiter =
-    options.limiter ??
-    createRateLimiter({
-      perIpLimit: Number(process.env.CONCIERGE_PER_MINUTE ?? 4),
-      windowMs: 60_000,
-      perIpDaily: Number(process.env.CONCIERGE_PER_VISITOR_DAILY ?? 8),
-      dailyLimit: Number(process.env.CONCIERGE_DAILY_LIMIT ?? 30),
-    });
+  const limiter = options.limiter ?? defaultConciergeLimiter();
+  // GraphQL reads are free TMDB lookups, so this limit is about being a polite API client, not about cost.
+  const graphqlLimiter = createRateLimiter({ perIpLimit: 30, windowMs: 60_000, dailyLimit: 20_000 });
 
   /** Loads a diary through a 10 minute cache. Only cache misses count against the rate limit. */
   async function getDiary(req: Request, username: string): Promise<LetterboxdDiary | { limited: number }> {
@@ -73,25 +67,27 @@ export function createApp(options: AppOptions): Express {
 
   /** Shared checks for both concierge endpoints. Returns the parsed body, or null after responding. */
   function conciergeGate(req: Request, res: Response): ConciergeRequest | null {
-    if (!concierge) {
-      res.status(503).json({ error: "The concierge isn't set up yet. Add ANTHROPIC_API_KEY on the server to turn it on." });
-      return null;
-    }
-    const body = conciergeRequestSchema.parse(req.body);
-    const limit = limiter.check(req.ip ?? "unknown");
+    const body = concierge ? conciergeRequestSchema.parse(req.body) : null;
+    const access = checkConciergeAccess(concierge, limiter, req.ip ?? "unknown");
+    if (access.ok) return body;
+    if (access.status === 429) tooMany(res, access.retryAfterSeconds, access.message);
+    else res.status(503).json({ error: access.message });
+    return null;
+  }
+
+  /** One GraphQL request over HTTP. Errors use the GraphQL shape ({ errors: [...] }), not the REST one. */
+  async function graphqlRoute(req: Request, res: Response, body: GraphqlRequestBody) {
+    const ip = req.ip ?? "unknown";
+    const limit = graphqlLimiter.check(ip);
     if (!limit.ok) {
-      tooMany(
-        res,
-        limit.retryAfterSeconds,
-        limit.reason === "daily"
-          ? "The concierge hit its daily limit. Browsing, Letterboxd, and Blend still work, and the concierge is back tomorrow."
-          : limit.reason === "ip_daily"
-            ? "You've used today's concierge questions. Browsing, Letterboxd, and Blend still work, and you get more tomorrow."
-            : `That's a lot of questions at once. Try again in ${limit.retryAfterSeconds} seconds.`,
-      );
-      return null;
+      res.setHeader("Retry-After", String(limit.retryAfterSeconds));
+      res.status(429).json({
+        errors: [{ message: `Too many requests. Try again in ${limit.retryAfterSeconds} seconds.`, extensions: { code: "RATE_LIMITED" } }],
+      });
+      return;
     }
-    return body;
+    const out = await runGraphql({ tmdb, concierge, limiter }, body, ip);
+    res.status(out.status).json(out.body);
   }
 
   const app = express();
@@ -159,6 +155,28 @@ export function createApp(options: AppOptions): Express {
       return tooMany(res, wait, `Too many lookups. Try again in ${wait} seconds.`);
     }
     res.json(await blendLoaded(tmdb, da, db));
+  });
+
+  /**
+   * The same movie data as a graph: the client picks the fields, and nested fields
+   * (cast, where to watch, recommendations) are only fetched when a query asks for them.
+   * Subscriptions run on this path over WebSocket, see graphqlWs.ts.
+   */
+  app.post("/api/graphql", async (req, res) => {
+    await graphqlRoute(req, res, (req.body ?? {}) as GraphqlRequestBody);
+  });
+
+  /** GET form, handy for links and curl: /api/graphql?query={genres{name}} */
+  app.get("/api/graphql", async (req, res) => {
+    const { query, operationName, variables } = req.query;
+    let parsed: unknown;
+    try {
+      parsed = typeof variables === "string" && variables ? JSON.parse(variables) : undefined;
+    } catch {
+      res.status(400).json({ errors: [{ message: "`variables` must be JSON", extensions: { code: "BAD_USER_INPUT" } }] });
+      return;
+    }
+    await graphqlRoute(req, res, { query, operationName, variables: parsed });
   });
 
   app.post("/api/concierge", async (req, res) => {
