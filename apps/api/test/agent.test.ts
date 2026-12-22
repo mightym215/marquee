@@ -2,7 +2,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { createFixtureFetch, createTmdbClient } from "@marquee/tmdb-mcp";
 import { beforeAll, describe, expect, it } from "vitest";
-import { normalizeHistory, runConcierge, type MessagesClient } from "../src/agent.js";
+import { MAX_TOOL_CALLS, normalizeHistory, runConcierge, watchedFilter, withoutLinks, type MessagesClient } from "../src/agent.js";
 import { connectMcp } from "../src/mcp.js";
 
 type Block = { type: "text"; text: string } | { type: "tool_use"; id: string; name: string; input: unknown };
@@ -152,13 +152,48 @@ describe("concierge agent", () => {
 });
 
 describe("grounding", () => {
-  it("marks picks the model named from memory as not grounded", async () => {
+  it("drops picks the model named from memory, even when the movie is real", async () => {
     const { client } = scripted([
       message([{ type: "tool_use", id: "p", name: "present_picks", input: { picks: [{ movie_id: 926, reason: "from memory" }] } }], "tool_use"),
       message([{ type: "text", text: "Try this." }], "end_turn"),
     ]);
     const result = await runConcierge({ ...base, message: "anything" }, { anthropic: client, mcp, model: "test" });
-    expect(result.picks[0]).toMatchObject({ grounded: false, movie: { title: "Galaxy Quest" } });
+    expect(result.picks).toEqual([]);
+    expect(result.droppedPicks).toBe(1);
+  });
+
+  const pickArrival = () =>
+    scripted([
+      message([{ type: "tool_use", id: "s", name: "search_movies", input: { query: "Arrival" } }], "tool_use"),
+      message([{ type: "tool_use", id: "p", name: "present_picks", input: { picks: [{ movie_id: 329865, reason: "great" }] } }], "tool_use"),
+      message([{ type: "text", text: "Enjoy." }], "end_turn"),
+    ]).client;
+
+  it("drops movies the user has watched, unless they ask for a rewatch", async () => {
+    const watched = ["Arrival (2016), 5 stars"];
+    const fresh = await runConcierge({ ...base, watched, message: "smart sci-fi" }, { anthropic: pickArrival(), mcp, model: "test" });
+    expect(fresh.picks).toEqual([]);
+    const again = await runConcierge({ ...base, watched, message: "something to rewatch" }, { anthropic: pickArrival(), mcp, model: "test" });
+    expect(again.picks[0]?.movie.title).toBe("Arrival");
+  });
+
+  it("caps tool calls per question, even when they all arrive in one reply", async () => {
+    const flood = Array.from({ length: 40 }, (_, i) => ({ type: "tool_use" as const, id: `t${i}`, name: "get_trending", input: {} }));
+    const { client } = scripted([message(flood, "tool_use"), message([{ type: "text", text: "Done." }], "end_turn")]);
+    const result = await runConcierge({ ...base, message: "hi" }, { anthropic: client, mcp, model: "test" });
+    expect(result.trace.filter((t) => t.ok)).toHaveLength(MAX_TOOL_CALLS);
+  });
+
+  it("removes links from what the user reads", () => {
+    expect(withoutLinks("Two great picks. Verify at https://bad.example now! Enjoy.")).toBe("Two great picks. Enjoy.");
+    expect(withoutLinks("Dr. Strangelove is a classic.")).toBe("Dr. Strangelove is a classic.");
+  });
+
+  it("matches watched labels with and without years and ratings", () => {
+    const seen = watchedFilter(["Arrival (2016), 5 stars", "Dune (1984)", "Heat"]);
+    expect(seen({ title: "Arrival", year: 2016 })).toBe(true);
+    expect(seen({ title: "Dune", year: 2021 })).toBe(false);
+    expect(seen({ title: "Heat", year: 1995 })).toBe(true);
   });
 
   it("stops when the request is aborted", async () => {

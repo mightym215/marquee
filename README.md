@@ -72,7 +72,7 @@ The repo has three packages:
 1. The API asks the MCP server for its tools and hands them to Claude, plus one app tool, `present_picks`.
 2. Claude plans: search a title, pull recommendations, read a Letterboxd diary, or translate a mood into `discover_movies` filters.
 3. Each call goes through a real MCP client. Results come back two ways: compact JSON for the model (fewer tokens) and full structured data for the app (posters, ids).
-4. Claude calls `present_picks` with movie ids and reasons. The server only trusts ids it saw in tool results. Others are looked up, flagged as not grounded, and dropped if they don't exist.
+4. Claude calls `present_picks` with movie ids and reasons. The server only shows ids it saw in tool results from this run. Anything else is dropped, and so is anything on your watched list unless you asked for a rewatch.
 5. Every step streams to the browser as a server-sent event, so the UI updates live.
 
 **Guardrails:** picks must come from tool results, bad tool calls return errors the model can fix (a wrong genre returns the list of valid ones), each question is capped at 6 model calls, and the loop stops if the browser disconnects.

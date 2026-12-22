@@ -43,7 +43,7 @@ export interface ConciergeResult {
   trace: ToolTrace[];
   steps: number;
   usage: { inputTokens: number; outputTokens: number };
-  /** Picks dropped because the id didn't match a real movie. */
+  /** Picks dropped because no tool returned that movie, or because the user has already watched it. */
   droppedPicks: number;
   ms: number;
 }
@@ -86,6 +86,35 @@ function collectMovies(structured: unknown, into: Map<number, MovieSummary>): vo
 
 const PRESENT_PICKS = "present_picks";
 const MAX_PICKS = 6;
+/** Tool calls one question may run, however many the model asks for in a single reply. */
+export const MAX_TOOL_CALLS = 12;
+/** Diaries fan out into a lookup per film, so they get a tighter limit. */
+export const MAX_DIARY_CALLS = 2;
+const DIARY_TOOLS = new Set(["get_letterboxd_diary", "blend_letterboxd"]);
+
+const LINK = /https?:\/\/|www\.|\b[\w.-]+@[\w-]+\.\w+|<\w+[^>]*>/i;
+
+/** Drops any sentence carrying a link, an email address, or markup. Marquee never needs to send one. */
+export function withoutLinks(text: string): string {
+  if (!LINK.test(text)) return text;
+  return text
+    .split(/(?<=[.!?])\s+|\n+/)
+    .filter((sentence) => !LINK.test(sentence))
+    .join(" ")
+    .trim();
+}
+
+const REWATCH = /\bre-?watch|\bwatch(ed)? (it |them )?again\b|\bseen before\b/i;
+
+/** Checks movies against labels like "Arrival (2016), 5 stars", which is how the app sends the watched list. */
+export function watchedFilter(watched: string[]): (movie: Pick<MovieSummary, "title" | "year">) => boolean {
+  const seen = new Set<string>();
+  for (const label of watched) {
+    const match = label.trim().match(/^(.*?)(?: \((\d{4})\))?(?:, [\d.]+ stars?)?$/);
+    if (match?.[1]) seen.add(`${match[1].toLowerCase()}|${match[2] ?? ""}`);
+  }
+  return ({ title, year }) => seen.has(`${title.toLowerCase()}|${year ?? ""}`) || seen.has(`${title.toLowerCase()}|`);
+}
 
 const presentPicksTool: Anthropic.Tool = {
   name: PRESENT_PICKS,
@@ -214,6 +243,8 @@ export async function runConcierge(req: ConciergeRequest, opts: ConciergeOptions
   let requestedPicks: { movie_id: number; reason: string }[] = [];
   let reply = "";
   let steps = 0;
+  let toolCalls = 0;
+  let diaryCalls = 0;
 
   while (steps < maxSteps) {
     if (signal?.aborted) break;
@@ -270,6 +301,15 @@ export async function runConcierge(req: ConciergeRequest, opts: ConciergeOptions
           return { type: "tool_result", tool_use_id: use.id, content: `Unknown tool ${use.name}`, is_error: true };
         }
 
+        const isDiary = DIARY_TOOLS.has(use.name);
+        if (toolCalls >= MAX_TOOL_CALLS || (isDiary && diaryCalls >= MAX_DIARY_CALLS)) {
+          finish(false, "tool limit reached");
+          const content = `Tool limit reached for this question. Call ${PRESENT_PICKS} with the movies you already have.`;
+          return { type: "tool_result", tool_use_id: use.id, content, is_error: true };
+        }
+        toolCalls += 1;
+        if (isDiary) diaryCalls += 1;
+
         try {
           const result = await mcp.callTool({ name: use.name, arguments: args });
           const isError = Boolean(result.isError);
@@ -288,24 +328,20 @@ export async function runConcierge(req: ConciergeRequest, opts: ConciergeOptions
     messages.push({ role: "user", content: results });
   }
 
-  // Resolve picks to full movie data. Ids the agent never saw in a tool result are looked up, not trusted.
+  // The prompt asks for all of this too, but only code can promise it: a pick has to come from a tool
+  // result in this run, and it can't be something the user has watched unless they asked for a rewatch.
+  const alreadyWatched = REWATCH.test(req.message) ? () => false : watchedFilter(req.watched);
   const picks: MoviePick[] = [];
   let droppedPicks = 0;
   for (const { movie_id, reason } of requestedPicks) {
-    let movie = seen.get(movie_id);
-    const grounded = Boolean(movie);
-    if (!movie) {
-      try {
-        const result = await mcp.callTool({ name: "get_movie_details", arguments: { movie_id } });
-        movie = result.isError ? undefined : (result.structuredContent as { movie?: MovieDetails } | undefined)?.movie;
-      } catch {
-        movie = undefined;
-      }
+    const movie = seen.get(movie_id);
+    if (!movie || alreadyWatched(movie)) droppedPicks += 1;
+    else if (!picks.some((p) => p.movie.id === movie.id)) {
+      picks.push({ movie, reason: withoutLinks(reason) || "A good fit for what you asked.", grounded: true });
     }
-    if (!movie) droppedPicks += 1;
-    else if (!picks.some((p) => p.movie.id === movie.id)) picks.push({ movie, reason, grounded });
   }
 
+  reply = withoutLinks(reply);
   if (!reply) {
     reply = picks.length
       ? "Here are a few I think you'll like."
