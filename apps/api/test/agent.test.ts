@@ -196,6 +196,29 @@ describe("grounding", () => {
     expect(seen({ title: "Heat", year: 1995 })).toBe(true);
   });
 
+  it("still shows checked picks when Claude goes down before the closing words", async () => {
+    const pick = (movie_id: number) =>
+      message([{ type: "tool_use", id: "t2", name: "present_picks", input: { picks: [{ movie_id, reason: "Big ideas." }] } }], "tool_use");
+    const search = () =>
+      message(
+        [
+          { type: "text", text: "Let me look." },
+          { type: "tool_use", id: "t1", name: "get_recommendations", input: { movie_id: 157336 } },
+        ],
+        "tool_use",
+      );
+    const ask = (responses: Anthropic.Message[]) =>
+      runConcierge({ ...base, message: "something like Interstellar" }, { anthropic: scripted(responses).client, mcp, model: "test" });
+
+    const result = await ask([search(), pick(329865)]); // the script runs out here, which throws like an outage
+    expect(result.picks.map((p) => p.movie.title)).toEqual(["Arrival"]);
+    expect(result.reply).toBe("Here are a few I think you'll like.");
+
+    // With nothing worth showing, it is still an error.
+    await expect(ask([search()])).rejects.toThrow("script ran out");
+    await expect(ask([search(), pick(424242)])).rejects.toThrow("script ran out");
+  });
+
   it("stops when the request is aborted", async () => {
     const controller = new AbortController();
     controller.abort();

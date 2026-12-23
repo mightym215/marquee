@@ -77,6 +77,18 @@ The repo has three packages:
 
 **Guardrails:** picks must come from tool results, bad tool calls return errors the model can fix (a wrong genre returns the list of valid ones), each question is capped at 6 model calls, and the loop stops if the browser disconnects.
 
+**When things break:**
+
+| What fails | What happens |
+| --- | --- |
+| Claude is overloaded or the connection drops | The SDK retries. If picks were already chosen and checked, you still get them, just without the closing sentence. Otherwise you're told to try again. |
+| A tool call has bad arguments | The error goes back to Claude so it can fix the call |
+| Claude names a movie no tool returned | The pick is dropped |
+| Claude asks for too many searches | Calls past the limit are refused, and it's told to choose from what it has |
+| The daily limit is reached | Asking pauses. Browsing, Letterboxd, and Blend keep working. |
+
+The first four are tested by [Turncoat](https://github.com/mightym215/turncoat), which stands in for Claude and misbehaves on purpose.
+
 **Cost controls:** the concierge is the only part that spends money (Claude API). The public demo allows 30 questions a day for the whole site, 8 per visitor per day, and 4 per visitor per minute, all set by environment variables. When a limit is hit, browsing, Letterboxd, and Blend keep working.
 
 ## Evaluation

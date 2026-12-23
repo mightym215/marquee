@@ -246,17 +246,41 @@ export async function runConcierge(req: ConciergeRequest, opts: ConciergeOptions
   let toolCalls = 0;
   let diaryCalls = 0;
 
+  // The prompt asks for all of this too, but only code can promise it: a pick has to come from a tool
+  // result in this run, and it can't be something the user has watched unless they asked for a rewatch.
+  const alreadyWatched = REWATCH.test(req.message) ? () => false : watchedFilter(req.watched);
+  const checkPicks = () => {
+    const picks: MoviePick[] = [];
+    let droppedPicks = 0;
+    for (const { movie_id, reason } of requestedPicks) {
+      const movie = seen.get(movie_id);
+      if (!movie || alreadyWatched(movie)) droppedPicks += 1;
+      else if (!picks.some((p) => p.movie.id === movie.id)) {
+        picks.push({ movie, reason: withoutLinks(reason) || "A good fit for what you asked.", grounded: true });
+      }
+    }
+    return { picks, droppedPicks };
+  };
+
   while (steps < maxSteps) {
     if (signal?.aborted) break;
     steps += 1;
     emit({ type: "step", step: steps });
-    const response = await anthropic.messages.create({
-      model,
-      max_tokens: 1024,
-      system: systemPrompt(req, now),
-      tools,
-      messages,
-    });
+    let response: Anthropic.Message;
+    try {
+      response = await anthropic.messages.create({
+        model,
+        max_tokens: 1024,
+        system: systemPrompt(req, now),
+        tools,
+        messages,
+      });
+    } catch (err) {
+      // The picks are the answer. If Claude goes down before its closing words, show them without the words.
+      if (checkPicks().picks.length === 0) throw err;
+      reply = "";
+      break;
+    }
     usage.inputTokens += response.usage.input_tokens;
     usage.outputTokens += response.usage.output_tokens;
 
@@ -328,19 +352,7 @@ export async function runConcierge(req: ConciergeRequest, opts: ConciergeOptions
     messages.push({ role: "user", content: results });
   }
 
-  // The prompt asks for all of this too, but only code can promise it: a pick has to come from a tool
-  // result in this run, and it can't be something the user has watched unless they asked for a rewatch.
-  const alreadyWatched = REWATCH.test(req.message) ? () => false : watchedFilter(req.watched);
-  const picks: MoviePick[] = [];
-  let droppedPicks = 0;
-  for (const { movie_id, reason } of requestedPicks) {
-    const movie = seen.get(movie_id);
-    if (!movie || alreadyWatched(movie)) droppedPicks += 1;
-    else if (!picks.some((p) => p.movie.id === movie.id)) {
-      picks.push({ movie, reason: withoutLinks(reason) || "A good fit for what you asked.", grounded: true });
-    }
-  }
-
+  const { picks, droppedPicks } = checkPicks();
   reply = withoutLinks(reply);
   if (!reply) {
     reply = picks.length
